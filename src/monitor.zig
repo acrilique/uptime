@@ -7,6 +7,10 @@ const clap = @import("clap");
 const zdt = @import("zdt");
 const uptime = @import("uptime");
 
+const default_targets = "8.8.8.8,1.1.1.1,9.9.9.9";
+
+const max_targets = 8;
+
 pub fn main(init: std.process.Init) !void {
     var stdout_buffer: [1024]u8 = undefined;
     var stdout_writer =
@@ -14,29 +18,27 @@ pub fn main(init: std.process.Init) !void {
     const stdout = &stdout_writer.interface;
 
     const desc =
-        \\This program monitors the internet connection by querying a DNS
-        \\server (e.g. from cron every minute) and appending state changes to
-        \\a log file (e.g.:
-        \\        2026-07-24T23:58:34Z MONITOR STARTED
-        \\        2026-07-25T00:15:31Z DOWN
-        \\        2026-07-25T00:16:06Z UP
-        \\).
-        \\
-        \\On each run, the current state is compared against the last logged
-        \\one: a UP/DOWN line is appended on a transition, and a HEARTBEAT line
-        \\whenever the last one is older than `--heartbeat-interval` seconds.
-        \\A failed probe is retried `--num-retries` times before it counts as
-        \\downtime. The log can then be analyzed with `uptime-parser`.
+        \\This program monitors the internet connection by querying a set of
+        \\DNS servers (e.g. from a systemd timer every few seconds) and
+        \\appending state changes to a log file.
+	\\
+        \\On each run, every server in --target is probed in parallel and the
+        \\connection counts as UP when a strict majority of them answers; a
+        \\failed round is retried --num-retries times before it counts as
+        \\downtime. The current state is compared against the last logged
+        \\one: a UP/DOWN line is appended on a transition, and a HEARTBEAT
+        \\line whenever the last one is older than `--heartbeat-interval`
+        \\seconds.
         \\
         \\
     ;
 
     const params = comptime clap.parseParamsComptime(
+        \\-t, --target <str>              Comma-separated DNS servers to query (default: 8.8.8.8,1.1.1.1,9.9.9.9).
+        \\-w, --timeout <u32>             Seconds to wait for DNS replies (default: 2).
+        \\-n, --num-retries <u32>         Failed round retries before reporting DOWN (default: 0).
+        \\-i, --heartbeat-interval <u32>  Seconds between heartbeat log entries (default: 1800).
         \\-h, --help                      Display this help and exit.
-        \\-t, --target <str>              DNS server to query (default: 8.8.8.8).
-        \\    --timeout <u32>             Seconds to wait for a DNS reply (default: 2).
-        \\    --num-retries <u32>         Failed probe retries before reporting DOWN (default: 0).
-        \\    --heartbeat-interval <u32>  Seconds between heartbeat log entries (default: 1800).
         \\<str>                           Path to the uptime log file.
     );
 
@@ -80,7 +82,7 @@ pub fn main(init: std.process.Init) !void {
         return error.MissingLogFile;
     };
 
-    const target = res.args.target orelse "8.8.8.8";
+    const target = res.args.target orelse default_targets;
     const timeout = res.args.timeout orelse 2;
     const num_retries = res.args.@"num-retries" orelse 0;
     const heartbeat_interval = res.args.@"heartbeat-interval" orelse 1800;
@@ -91,8 +93,10 @@ pub fn main(init: std.process.Init) !void {
     }
 
     // fail early and clearly on a bad --target, before touching the log
-    _ = std.Io.net.Ip4Address.parse(target, 53) catch {
-        std.debug.print("error: Error parsing `--target` argument. An IPv4 address is expected.\n", .{});
+    var names: [max_targets][]const u8 = undefined;
+    var addrs: [max_targets]std.Io.net.Ip4Address = undefined;
+    const num_targets = parseTargetList(target, &names, &addrs) catch {
+        std.debug.print("error: Error parsing `--target` argument. A comma-separated list of IPv4 addresses is expected.\n", .{});
         return error.ParseError;
     };
 
@@ -188,13 +192,17 @@ pub fn main(init: std.process.Init) !void {
     }
     const last_state = known.state orelse true; // no state logged yet: assume UP
 
-    const current_state: bool = try dnsProbeWithRetries(
+    var probes: [max_targets]Probe = undefined;
+    buildProbes(init.io, addrs[0..num_targets], probes[0..num_targets]);
+
+    const now = zdt.Datetime.nowUTC(init.io);
+
+    const current_state = try probeWithRetries(
         init.io,
-        target,
+        probes[0..num_targets],
         timeout,
         num_retries,
     );
-    const now = zdt.Datetime.nowUTC(init.io);
 
     const transition = current_state != last_state;
     const heartbeat = known.heartbeat == null or
@@ -231,33 +239,95 @@ pub fn main(init: std.process.Init) !void {
             if (current_state) "HEARTBEAT UP" else "HEARTBEAT DOWN",
         );
         try log.writePositionalAll(init.io, line, pos);
+        pos += line.len;
     }
 }
 
-/// Retries a failed probe `retries` times before giving up, so a single
-/// lost reply doesn't get logged as downtime
-fn dnsProbeWithRetries(
+fn parseTargetList(
+    value: []const u8,
+    names: [][]const u8,
+    addrs: []std.Io.net.Ip4Address,
+) error{ EmptyTarget, BadAddress, TooManyTargets }!usize {
+    std.debug.assert(names.len == addrs.len);
+    var it = std.mem.splitScalar(u8, value, ',');
+    var n: usize = 0;
+    while (it.next()) |raw| {
+        const name = std.mem.trim(u8, raw, " \t");
+        if (name.len == 0) return error.EmptyTarget;
+        if (n == names.len) return error.TooManyTargets;
+        addrs[n] = std.Io.net.Ip4Address.parse(name, 53) catch
+            return error.BadAddress;
+        names[n] = name;
+        n += 1;
+    }
+    return n;
+}
+
+const ProbeStatus = enum { ok, timeout, send_error };
+
+const ProbeResult = struct {
+    status: ProbeStatus,
+    /// Round-trip time of the valid reply; 0 unless status == .ok.
+    rtt_ms: u64 = 0,
+};
+
+const Probe = struct {
+    dest: std.Io.net.IpAddress,
+    query: [dns_query_len]u8,
+};
+
+const dns_query_template = [_]u8{
+    0x00, 0x00, // id: overwritten with a random value per probe
+    0x01, 0x00, // flags: recursion desired
+    0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // one question
+    0x03, 'c', 'o', 'm', 0x00, // qname: com
+    0x00, 0x01, // qtype: A
+    0x00, 0x01, // qclass: IN
+};
+const dns_query_len = dns_query_template.len;
+
+fn buildProbes(
     io: std.Io,
-    host: []const u8,
+    addrs: []const std.Io.net.Ip4Address,
+    probes: []Probe,
+) void {
+    std.debug.assert(addrs.len == probes.len);
+    for (addrs, 0..) |addr, i| {
+        probes[i] = .{
+            .dest = .{ .ip4 = addr },
+            .query = dns_query_template,
+        };
+        std.Io.random(io, probes[i].query[0..2]);
+    }
+}
+
+/// Retries a failed round `retries` times before giving up, so a single
+/// lost reply doesn't get logged as downtime.
+fn probeWithRetries(
+    io: std.Io,
+    probes: []Probe,
     timeout_s: u32,
     retries: u32,
 ) !bool {
     var remaining = retries;
+    var results: [max_targets]ProbeResult = undefined;
     while (true) {
-        if (try dnsProbe(io, host, timeout_s)) return true;
+        try probeRound(io, probes, timeout_s, results[0..probes.len]);
+        if (majorityUp(results[0..probes.len])) return true;
         if (remaining == 0) return false;
         remaining -= 1;
     }
 }
 
-/// Sends a DNS query to `host` and waits up to `timeout_s` seconds for a
-/// reply from the same server whose DNS id matches the query.
-fn dnsProbe(io: std.Io, host: []const u8, timeout_s: u32) !bool {
+fn probeRound(
+    io: std.Io,
+    probes: []Probe,
+    timeout_s: u32,
+    results: []ProbeResult,
+) !void {
+    std.debug.assert(probes.len == results.len);
     const any: std.Io.net.IpAddress =
         .{ .ip4 = try std.Io.net.Ip4Address.parse("0.0.0.0", 0) };
-    const dest: std.Io.net.IpAddress =
-        .{ .ip4 = try std.Io.net.Ip4Address.parse(host, 53) };
-
     const sock = try std.Io.net.IpAddress.bind(
         &any,
         io,
@@ -265,18 +335,16 @@ fn dnsProbe(io: std.Io, host: []const u8, timeout_s: u32) !bool {
     );
     defer sock.close(io);
 
-    var query = [_]u8{
-        0x12, 0x34, // id: overwritten with a random value below
-        0x01, 0x00, // flags: recursion desired
-        0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // one question
-        0x03, 'c', 'o', 'm', 0x00, // qname: com
-        0x00, 0x01, // qtype: A
-        0x00, 0x01, // qclass: IN
-    };
-    // the transaction id is the only anti-spoofing secret in the exchange;
-    // it must be unpredictable per query or a forged reply can fabricate UP
-    std.Io.random(io, query[0..2]);
-    sock.send(io, &dest, &query) catch return false;
+    const round_start = std.Io.Timestamp.now(io, .awake);
+    var pending: usize = 0;
+    for (probes, 0..) |*p, i| {
+        sock.send(io, &p.dest, &p.query) catch {
+            results[i] = .{ .status = .send_error };
+            continue;
+        };
+        results[i] = .{ .status = .timeout };
+        pending += 1;
+    }
 
     const timeout: std.Io.Timeout = .{
         .duration = .{
@@ -287,18 +355,51 @@ fn dnsProbe(io: std.Io, host: []const u8, timeout_s: u32) !bool {
     const deadline = timeout.toDeadline(io);
 
     var buf: [512]u8 = undefined;
-    while (true) {
+    while (pending > 0 and !majorityUp(results)) {
         const msg = sock.receiveTimeout(
             io,
             &buf,
             deadline,
         ) catch |err|
             switch (err) {
-                error.Timeout => return false,
+                error.Timeout => break,
                 else => return err,
             };
-        if (msg.from.eql(&dest) and isValidReply(&query, msg.data)) return true;
+        const i = matchReply(probes, results, &msg.from, msg.data) orelse
+            continue;
+        results[i] = .{
+            .status = .ok,
+            .rtt_ms = @intCast(round_start
+                .durationTo(std.Io.Timestamp.now(io, .awake))
+                .toMilliseconds()),
+        };
+        pending -= 1;
     }
+}
+
+fn majorityUp(results: []const ProbeResult) bool {
+    var answered: usize = 0;
+    for (results) |r| {
+        if (r.status == .ok) answered += 1;
+    }
+    return 2 * answered > results.len;
+}
+
+/// Find the probe a datagram belongs to.
+fn matchReply(
+    probes: []const Probe,
+    results: []const ProbeResult,
+    from: *const std.Io.net.IpAddress,
+    reply: []const u8,
+) ?usize {
+    std.debug.assert(probes.len == results.len);
+    for (probes, 0..) |*p, i| {
+        if (results[i].status != .timeout) continue;
+        if (!p.dest.eql(from)) continue;
+        if (!isValidReply(&p.query, reply)) continue;
+        return i;
+    }
+    return null;
 }
 
 /// Check a DNS reply against the query sent: it must carry the same
@@ -350,6 +451,111 @@ fn testReply(
     }
     @memcpy(buf[n .. n + trailer.len], trailer);
     return buf[0 .. n + trailer.len];
+}
+
+fn testProbe(ip: []const u8) !Probe {
+    return .{
+        .dest = .{ .ip4 = try std.Io.net.Ip4Address.parse(ip, 53) },
+        .query = test_query,
+    };
+}
+
+fn testFrom(ip: []const u8) !std.Io.net.IpAddress {
+    return .{ .ip4 = try std.Io.net.Ip4Address.parse(ip, 53) };
+}
+
+test "parseTargetList: splits, trims and keeps display names" {
+    var names: [3][]const u8 = undefined;
+    var addrs: [3]std.Io.net.Ip4Address = undefined;
+    const n = try parseTargetList("8.8.8.8, 1.1.1.1 ,9.9.9.9", &names, &addrs);
+    try testing.expectEqual(@as(usize, 3), n);
+    try testing.expectEqualStrings("8.8.8.8", names[0]);
+    try testing.expectEqualStrings("1.1.1.1", names[1]);
+    try testing.expectEqualStrings("9.9.9.9", names[2]);
+}
+
+test "parseTargetList: rejects empty entries, bad addresses and overflow" {
+    var names: [2][]const u8 = undefined;
+    var addrs: [2]std.Io.net.Ip4Address = undefined;
+    try testing.expectError(
+        error.EmptyTarget,
+        parseTargetList("8.8.8.8,,1.1.1.1", &names, &addrs),
+    );
+    try testing.expectError(error.EmptyTarget, parseTargetList("", &names, &addrs));
+    try testing.expectError(
+        error.BadAddress,
+        parseTargetList("8.8.8.8,dns.google", &names, &addrs),
+    );
+    try testing.expectError(
+        error.TooManyTargets,
+        parseTargetList("8.8.8.8,1.1.1.1,9.9.9.9", &names, &addrs),
+    );
+}
+
+test "majorityUp: strict majority of the targets must answer" {
+    // one target: the historical single-probe behavior
+    try testing.expect(majorityUp(&.{.{ .status = .ok }}));
+    try testing.expect(!majorityUp(&.{.{ .status = .timeout }}));
+    // two targets: one answer is not a majority
+    try testing.expect(!majorityUp(&.{
+        .{ .status = .ok, .rtt_ms = 20 },
+        .{ .status = .timeout },
+    }));
+    // three targets: any one resolver can fail in either direction
+    try testing.expect(majorityUp(&.{
+        .{ .status = .ok, .rtt_ms = 20 },
+        .{ .status = .ok, .rtt_ms = 31 },
+        .{ .status = .timeout },
+    }));
+    try testing.expect(!majorityUp(&.{
+        .{ .status = .ok, .rtt_ms = 20 },
+        .{ .status = .timeout },
+        .{ .status = .send_error },
+    }));
+}
+
+test "matchReply: a valid reply matches only its own pending probe" {
+    var second = try testProbe("1.1.1.1");
+    second.query[0] = 0x11;
+    second.query[1] = 0x11;
+    const probes = [_]Probe{ try testProbe("8.8.8.8"), second };
+    var results = [_]ProbeResult{
+        .{ .status = .timeout },
+        .{ .status = .timeout },
+    };
+
+    var buf: [64]u8 = undefined;
+    const reply = testReply(&buf, 0xabcd, 0x8180, true, "");
+
+    // right server, right transaction id, valid DNS: a match
+    try testing.expectEqual(
+        @as(?usize, 0),
+        matchReply(&probes, &results, &(try testFrom("8.8.8.8")), reply),
+    );
+    // right server, wrong transaction id: no match
+    try testing.expectEqual(
+        @as(?usize, null),
+        matchReply(&probes, &results, &(try testFrom("1.1.1.1")), reply),
+    );
+    // unknown server: no match
+    try testing.expectEqual(
+        @as(?usize, null),
+        matchReply(&probes, &results, &(try testFrom("9.9.9.9")), reply),
+    );
+
+    // duplicate reply for an already answered probe: ignored
+    results[0] = .{ .status = .ok, .rtt_ms = 20 };
+    try testing.expectEqual(
+        @as(?usize, null),
+        matchReply(&probes, &results, &(try testFrom("8.8.8.8")), reply),
+    );
+
+    // reply for a probe that was never sent: ignored
+    results[0] = .{ .status = .send_error };
+    try testing.expectEqual(
+        @as(?usize, null),
+        matchReply(&probes, &results, &(try testFrom("8.8.8.8")), reply),
+    );
 }
 
 test "isValidReply: accepts a well-formed reply echoing the question" {
