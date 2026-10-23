@@ -34,12 +34,12 @@
     .dependencies = .{
         .clap = .{
             .lazy = true,
-            .url = "https://github.com/Hejsil/zig-clap/archive/refs/tags/0.12.0.tar.gz",
-            .hash = "clap-0.12.0-oBajB7foAQDqlSwaSG5g0yq7xGbQARUsBk5T64gAOqP5",
+            .url = "git+https://github.com/Hejsil/zig-clap#05faf3905e8548f5cc269a8836e154065e70128d",
+            .hash = "clap-0.12.0-oBajB4XpAQCF1WRKnD5KOKPsnwwT_NNdAJ7Ww3irYJac",
         },
         .zdt = .{
-            .url = "https://codeberg.org/FObersteiner/zdt/archive/v0.9.8.tar.gz",
-            .hash = "zdt-0.9.8-xr0_vHrgEQA6h5_VpXPw5RPuNuks48Ukws5kB0vX0Nys",
+            .url = "https://codeberg.org/FObersteiner/zdt/archive/v0.10.5-master.tar.gz",
+            .hash = "zdt-0.10.5-xr0_vLTdEQAhd_L_T4WlU1cU2IFDBJhkS4s0lJNVLqfb",
         },
         .datastar = .{
             .lazy = true,

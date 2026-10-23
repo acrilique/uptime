@@ -84,9 +84,7 @@ pub fn build(b: *std.Build) void {
 
     parser_run_cmd.step.dependOn(b.getInstallStep());
 
-    if (b.args) |args| {
-        parser_run_cmd.addArgs(args);
-    }
+    parser_run_cmd.addPassthruArgs();
 
     const monitor_run_step = b.step("run-monitor", "Run the monitor");
 
@@ -95,9 +93,7 @@ pub fn build(b: *std.Build) void {
 
     monitor_run_cmd.step.dependOn(b.getInstallStep());
 
-    if (b.args) |args| {
-        monitor_run_cmd.addArgs(args);
-    }
+    monitor_run_cmd.addPassthruArgs();
 
     const dashboard_run_step = b.step("run-dashboard", "Run the dashboard");
 
@@ -106,9 +102,7 @@ pub fn build(b: *std.Build) void {
 
     dashboard_run_cmd.step.dependOn(b.getInstallStep());
 
-    if (b.args) |args| {
-        dashboard_run_cmd.addArgs(args);
-    }
+    dashboard_run_cmd.addPassthruArgs();
 
     const uptime_tests = b.addTest(.{
         .root_module = uptime,
