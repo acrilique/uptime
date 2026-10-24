@@ -12,7 +12,7 @@ repository provides a library and three cli applications.
   to easily check stats. The page updates live in the browser via Server-Sent
   Events ([Datastar]).
 
-Build everything with `zig build`. The latest stable zig (0.16.0 at the time of
+Build everything with `zig build`. The latest stable zig (0.17.0 at the time of
 writing) is required.
 
 To add the library to your zig project, run the following command from the
