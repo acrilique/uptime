@@ -310,7 +310,8 @@ p.back a {
   font-size: 1.05rem;
 }
 
-/* outage pager */
+/* outage pager: "← Older" into the past on the left, "Newer →" back
+   toward now on the right, matching the timeline's axis */
 
 nav.pager {
   display: flex;
@@ -318,8 +319,8 @@ nav.pager {
   margin-top: 0.6rem;
 }
 
-/* sole link (first page: only "Older") sits right, not left */
-nav.pager a.older {
+/* sole link (deepest page: only "Newer") sits right, not left */
+nav.pager a.newer {
   margin-left: auto;
 }
 
@@ -327,6 +328,24 @@ nav.pager a {
   color: var(--accent);
   text-decoration: none;
   font-size: 1.05rem;
+}
+
+/* step pager beside the tabs: compact ghost pills echoing the tabs,
+   pinned to the edges — past on the left, toward now on the right */
+
+nav.pager.steps {
+  justify-content: space-between;
+  margin-bottom: 1.1rem;
+}
+
+nav.pager.steps a {
+  padding: 0.3rem 1.1rem;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--card);
+  color: var(--muted);
+  text-decoration: none;
+  font-size: 0.9rem;
 }
 
 /* footer */

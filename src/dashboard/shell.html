@@ -9,10 +9,11 @@
 <script type="module" src="/datastar.js"></script>
 </head>
 <body
-  data-signals="{{win: '{s}'}}"
-  data-effect="window.__uptimeSse?.abort(); window.__uptimeSse = new AbortController(); @get('/events?window=' + $win, {{requestCancellation: window.__uptimeSse}})"
+  data-signals="{{win: '{s}', step: {d}}}"
+  data-effect="window.__uptimeSse?.abort(); window.__uptimeSse = new AbortController(); @get('/events?window=' + $win + '&step=' + $step, {{requestCancellation: window.__uptimeSse}})"
 >
 <main>
+{s}
 {s}
 {s}
 {s}

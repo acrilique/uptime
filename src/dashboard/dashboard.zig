@@ -39,6 +39,8 @@ const outage_teaser_rows: usize = 3;
 const svg_width: f64 = 1000;
 /// minimum visible width of a downtime slice, in viewBox units
 const min_down_width: f64 = 2.0;
+/// regions the SSE stream patches per tick; keep in sync with snapshotBlocks
+const live_region_count: usize = 6;
 
 // ---------------------------------------------------------------------------
 // windows
@@ -159,12 +161,26 @@ const Snapshot = struct {
     /// are rendered; null means the newest page
     before: ?zdt.Datetime = null,
     window: Window,
+    /// how many window-lengths back from now this view is paged
+    step: u16 = 0,
     ws: zdt.Datetime,
     we: zdt.Datetime,
 };
 
-fn errSnapshot(window: Window, ws: zdt.Datetime, we: zdt.Datetime, msg: []const u8) Snapshot {
-    return .{ .ok = false, .err_msg = msg, .window = window, .ws = ws, .we = we };
+fn errSnapshot(view: View, ws: zdt.Datetime, we: zdt.Datetime, msg: []const u8) Snapshot {
+    return .{ .ok = false, .err_msg = msg, .window = view.window, .step = view.step, .ws = ws, .we = we };
+}
+
+/// The window's [ws, we]: a span of the window's own length, paged back
+/// `step` lengths from `now`; step 0 ends at `now`.
+fn windowEdges(view: View, now: zdt.Datetime) struct { ws: zdt.Datetime, we: zdt.Datetime } {
+    const dur = windowDuration(view.window);
+    var we = now;
+    var paged = view.step;
+    while (paged > 0) : (paged -= 1)
+        we = we.sub(dur) catch unreachable;
+    const ws = we.sub(dur) catch unreachable;
+    return .{ .ws = ws, .we = we };
 }
 
 fn buildSnapshot(
@@ -176,12 +192,12 @@ fn buildSnapshot(
     now: zdt.Datetime,
 ) Snapshot {
     const window = view.window;
-    const dur = windowDuration(window);
-    const ws = now.sub(dur) catch unreachable;
-    const we = now;
+    const edges = windowEdges(view, now);
+    const ws = edges.ws;
+    const we = edges.we;
 
     var events = uptime.parseFile(io, arena, log_path) catch |e| {
-        return errSnapshot(window, ws, we, switch (e) {
+        return errSnapshot(view, ws, we, switch (e) {
             error.FileNotFound => "Log file not found — is the monitor running?",
             error.AccessDenied => "Cannot read the log file.",
             error.IsDir => "The log path is a directory.",
@@ -193,15 +209,15 @@ fn buildSnapshot(
     defer events.deinit(arena);
 
     if (events.items.len == 0)
-        return errSnapshot(window, ws, we, "No checks recorded yet — waiting for data.");
+        return errSnapshot(view, ws, we, "No checks recorded yet — waiting for data.");
 
-    const result = uptime.analyze(events, null, we, threshold, dur) catch
-        return errSnapshot(window, ws, we, "Could not analyze the log.");
+    const result = uptime.analyze(events, null, we, threshold, windowDuration(window)) catch
+        return errSnapshot(view, ws, we, "Could not analyze the log.");
 
     const segs = uptime.buildSegments(arena, events.items, ws, we, threshold) catch
-        return errSnapshot(window, ws, we, "Could not analyze the log.");
+        return errSnapshot(view, ws, we, "Could not analyze the log.");
     const outage_rows = uptime.outagesFromSegments(arena, segs, we) catch
-        return errSnapshot(window, ws, we, "Could not analyze the log.");
+        return errSnapshot(view, ws, we, "Could not analyze the log.");
 
     var snap = Snapshot{
         .ok = true,
@@ -210,12 +226,15 @@ fn buildSnapshot(
         .outage_rows = outage_rows,
         .before = view.before,
         .window = window,
+        .step = view.step,
         .ws = ws,
         .we = we,
     };
 
     // hero: current state = last event; run start = first event of that
-    // state's run (heartbeats of the same state belong to the run)
+    // state's run (heartbeats of the same state belong to the run). The
+    // hero is anchored at `now`, not the window end, so a paged-back view
+    // still shows the live status rather than a historical one.
     const items = events.items;
     const last = items[items.len - 1];
     var run_start_idx = items.len - 1;
@@ -224,8 +243,8 @@ fn buildSnapshot(
 
     snap.state = if (last.state) .up else .down;
     snap.since = items[run_start_idx].ts;
-    snap.since_dur = we.diff(snap.since);
-    snap.stale = we.diff(last.ts).asNanoseconds() > threshold.asNanoseconds();
+    snap.since_dur = now.diff(snap.since);
+    snap.stale = now.diff(last.ts).asNanoseconds() > threshold.asNanoseconds();
 
     return snap;
 }
@@ -325,10 +344,19 @@ fn renderTimeline(arena: std.mem.Allocator, snap: Snapshot, tz: *const zdt.Timez
     const spec = windowSpec(snap.window);
     const total_ns: f64 = @floatFromInt(@max(nsBetween(snap.we, snap.ws), 1));
 
+    // a paged-back window names its end; only step 0 reaches now
+    var heading: Io.Writer.Allocating = .init(arena);
+    if (snap.step > 0) {
+        try heading.writer.print("{s} ending ", .{spec.label});
+        try writeTimestamp(&heading.writer, snap.we, tz);
+    } else {
+        try heading.writer.print("Last {s}", .{spec.label});
+    }
+
     try w.print(
-        \\<section id="timeline" class="timeline"><h2>Last {s}</h2>
-        \\<svg viewBox="0 0 {d:.0} 48" preserveAspectRatio="none" shape-rendering="crispEdges" role="img" aria-label="uptime timeline for the last {s}">
-    , .{ spec.label, svg_width, spec.label });
+        \\<section id="timeline" class="timeline"><h2>{s}</h2>
+        \\<svg viewBox="0 0 {d:.0} 48" preserveAspectRatio="none" shape-rendering="crispEdges" role="img" aria-label="uptime timeline: {s}">
+    , .{ heading.written(), svg_width, heading.written() });
 
     for (snap.segs) |seg| {
         const start_ns: f64 = @floatFromInt(nsBetween(seg.start, snap.ws));
@@ -353,7 +381,9 @@ fn renderTimeline(arena: std.mem.Allocator, snap: Snapshot, tz: *const zdt.Timez
     try writeTimestamp(w, snap.ws, tz);
     try w.writeAll("</span><span>");
     try writeTimestamp(w, mid, tz);
-    try w.writeAll("</span><span>now</span></div>");
+    try w.writeAll("</span><span>");
+    if (snap.step > 0) try writeTimestamp(w, snap.we, tz) else try w.writeAll("now");
+    try w.writeAll("</span></div>");
     try w.writeAll(
         \\<div class="legend"><span class="l-up">up</span><span class="l-down">down</span><span class="l-unknown">no data</span></div>
         \\</section>
@@ -392,10 +422,9 @@ fn renderOutageTeaser(arena: std.mem.Allocator, snap: Snapshot, tz: *const zdt.T
     }
     try w.writeAll("</tbody></table>");
     if (snap.outage_rows.len > outage_teaser_rows) {
-        try w.print(
-            "<a class=\"more\" href=\"/outages?window={s}\">All outages →</a>",
-            .{windowSpec(snap.window).id},
-        );
+        try w.writeAll("<a class=\"more\" href=\"");
+        try writeViewHref(w, "/outages", snap.window, snap.step, null);
+        try w.writeAll("\">All outages →</a>");
     }
     try w.writeAll("</section>");
 
@@ -470,12 +499,26 @@ fn writeOutageRow(w: *Io.Writer, row: uptime.Outage, tz: *const zdt.Timezone) !v
     try w.writeAll("</td></tr>");
 }
 
+/// `base?window=<id>[&step=<n>][&before=<cursor>]` — the one way every
+/// cross-link builds its URL, so a paged-back view survives navigation.
+fn writeViewHref(
+    w: *Io.Writer,
+    base: []const u8,
+    window: Window,
+    step: u16,
+    before: ?zdt.Datetime,
+) !void {
+    try w.print("{s}?window={s}", .{ base, windowSpec(window).id });
+    if (step > 0) try w.print("&step={d}", .{step});
+    if (before) |cursor| try w.print("&before={f}", .{utcOf(cursor)});
+}
+
 /// Prev/next links around one archive page. "Older" anchors at the oldest
 /// visible row; "Newer" at the row one full page above it, dropping the
-/// cursor when that page already reaches the newest outages.
+/// cursor when that page already reaches the newest outages. Arrows follow
+/// the timeline's axis: ← into the past, → toward now.
 fn writePager(w: *Io.Writer, snap: Snapshot, start: usize, end: usize) !void {
     const rows = snap.outage_rows;
-    const id = windowSpec(snap.window).id;
 
     const has_newer = end < rows.len;
     const newer_before: ?zdt.Datetime = if (has_newer and end + outage_page_size < rows.len)
@@ -487,18 +530,15 @@ fn writePager(w: *Io.Writer, snap: Snapshot, start: usize, end: usize) !void {
     if (!has_newer and older_before == null) return;
 
     try w.writeAll("<nav class=\"pager\">");
-    if (has_newer) {
-        if (newer_before) |cursor| {
-            try w.print("<a href=\"/outages?window={s}&before={f}\">← Newer</a>", .{ id, utcOf(cursor) });
-        } else {
-            try w.print("<a href=\"/outages?window={s}\">← Newer</a>", .{id});
-        }
-    }
     if (older_before) |cursor| {
-        try w.print(
-            "<a class=\"older\" href=\"/outages?window={s}&before={f}\">Older →</a>",
-            .{ id, utcOf(cursor) },
-        );
+        try w.writeAll("<a href=\"");
+        try writeViewHref(w, "/outages", snap.window, snap.step, cursor);
+        try w.writeAll("\">← Older</a>");
+    }
+    if (has_newer) {
+        try w.writeAll("<a class=\"newer\" href=\"");
+        try writeViewHref(w, "/outages", snap.window, snap.step, newer_before);
+        try w.writeAll("\">Newer →</a>");
     }
     try w.writeAll("</nav>");
 }
@@ -526,7 +566,7 @@ fn renderTabs(arena: std.mem.Allocator, base: []const u8, current: Window, live:
         if (live) {
             try w.print(
                 "<a href=\"/?window={s}\" class=\"{s}\"" ++
-                    " data-on:click=\"evt.preventDefault(); $win = '{s}'; history.replaceState(null, '', '/?window={s}')\"" ++
+                    " data-on:click=\"evt.preventDefault(); $win = '{s}'; $step = 0; history.replaceState(null, '', '/?window={s}')\"" ++
                     " data-attr:class=\"$win === '{s}' ? 'active' : ''\">{s}</a>",
                 .{ spec.id, tabCls(current, @enumFromInt(i)), spec.id, spec.id, spec.id, spec.tab },
             );
@@ -535,6 +575,27 @@ fn renderTabs(arena: std.mem.Allocator, base: []const u8, current: Window, live:
                 base, spec.id, tabCls(current, @enumFromInt(i)), spec.tab,
             });
         }
+    }
+    try w.writeAll("</nav>");
+    return buf.written();
+}
+
+/// Step pager: pages the window back/forward by its own length. Plain
+/// links, unlike the signal-driven tabs — stepping is a coarse, rare move
+/// and the URL should carry it honestly. Arrows follow the timeline's
+/// axis: ← into the past, → toward now. Carries `id="pager"` so the SSE
+/// stream can morph it back to the step-0 state after a tab click.
+fn renderPager(arena: std.mem.Allocator, base: []const u8, snap: Snapshot) ![]const u8 {
+    var buf: Io.Writer.Allocating = .init(arena);
+    const w = &buf.writer;
+    try w.writeAll("<nav id=\"pager\" class=\"pager steps\" aria-label=\"Period\">");
+    try w.writeAll("<a href=\"");
+    try writeViewHref(w, base, snap.window, snap.step +| 1, null);
+    try w.writeAll("\">← Older</a>");
+    if (snap.step > 0) {
+        try w.writeAll("<a href=\"");
+        try writeViewHref(w, base, snap.window, snap.step - 1, null);
+        try w.writeAll("\">Newer →</a>");
     }
     try w.writeAll("</nav>");
     return buf.written();
@@ -553,11 +614,14 @@ fn renderPage(
     const outages = try renderOutageTeaser(arena, snap, tz);
     const generated = try wrapGenerated(arena, try renderGenerated(arena, now, tz, refresh_s));
     const tabs = try renderTabs(arena, "/", snap.window, true);
+    const pager = try renderPager(arena, "/", snap);
 
     return std.fmt.allocPrint(arena, shell_tpl, .{
-        windowSpec(snap.window).id, // <body data-init> SSE bootstrap, first {s} in the shell
+        windowSpec(snap.window).id, // <body data-signals> SSE bootstrap, first {s} in the shell
+        snap.step, // seeds $step next to $win in the same data-signals
         hero,
         tabs,
+        pager,
         summary,
         timeline,
         outages,
@@ -566,21 +630,22 @@ fn renderPage(
 }
 
 /// The `/outages` page: a breadcrumb back to the dashboard, the window
-/// tabs and one full page of the outage list.
+/// tabs, the step pager and one full page of the outage list.
 fn renderArchive(arena: std.mem.Allocator, snap: Snapshot, tz: *const zdt.Timezone) ![]const u8 {
     var head: Io.Writer.Allocating = .init(arena);
-    try head.writer.print(
-        "<p class=\"back\"><a href=\"/?window={s}\">← Dashboard</a></p>",
-        .{windowSpec(snap.window).id},
-    );
+    try head.writer.writeAll("<p class=\"back\"><a href=\"");
+    try writeViewHref(&head.writer, "/", snap.window, snap.step, null);
+    try head.writer.writeAll("\">← Dashboard</a></p>");
     return std.fmt.allocPrint(arena, archive_tpl, .{
         head.written(),
         try renderTabs(arena, "/outages", snap.window, false),
+        try renderPager(arena, "/outages", snap),
         try renderOutages(arena, snap, tz),
     });
 }
 
-/// All live regions as one concatenated SSE payload.
+/// All live regions as one concatenated SSE payload. Keep
+/// `live_region_count` in sync with the regions concatenated here.
 fn snapshotBlocks(
     arena: std.mem.Allocator,
     snap: Snapshot,
@@ -589,6 +654,7 @@ fn snapshotBlocks(
     now: zdt.Datetime,
 ) ![]const u8 {
     const hero = try datastar.patchElements(arena, try renderHero(arena, snap, tz), .{});
+    const pager = try datastar.patchElements(arena, try renderPager(arena, "/", snap), .{});
     const summary = try datastar.patchElements(arena, try renderSummary(arena, snap), .{});
     const timeline = try datastar.patchElements(arena, try renderTimeline(arena, snap, tz), .{});
     const outages = try datastar.patchElements(arena, try renderOutageTeaser(arena, snap, tz), .{});
@@ -597,7 +663,7 @@ fn snapshotBlocks(
         try wrapGenerated(arena, try renderGenerated(arena, now, tz, refresh_s)),
         .{},
     );
-    return std.mem.concat(arena, u8, &.{ hero, summary, timeline, outages, generated });
+    return std.mem.concat(arena, u8, &.{ hero, pager, summary, timeline, outages, generated });
 }
 
 /// the SSE patch for the footer must morph a <p id="generated">, so wrap
@@ -858,10 +924,12 @@ fn handleRequest(
 }
 
 /// The query parameters that pick what a page renders: `window` (default
-/// when absent, error when unknown) and `before`, the outage-list cursor.
+/// when absent, error when unknown), `before`, the outage-list cursor, and
+/// `step`, how many window-lengths back from now the view is paged.
 const View = struct {
     window: Window = .h24,
     before: ?zdt.Datetime = null,
+    step: u16 = 0,
 };
 
 fn viewFromQuery(query: []const u8) !View {
@@ -876,6 +944,9 @@ fn viewFromQuery(query: []const u8) !View {
                 return error.BadCursor;
             // normalize to UTC so the cursor survives the URL round-trip
             view.before = utcOf(ts);
+        } else if (std.mem.startsWith(u8, pair, "step=")) {
+            view.step = std.fmt.parseInt(u16, pair["step=".len..], 10) catch
+                return error.BadStep;
         }
     }
     return view;
@@ -885,6 +956,7 @@ fn badQuery(request: *std.http.Server.Request, err: anyerror) !void {
     const msg = switch (err) {
         error.UnknownWindow => "unknown window",
         error.BadCursor => "invalid `before` value",
+        error.BadStep => "invalid `step` value",
         else => "invalid query",
     };
     return request.respond(msg, .{ .status = .bad_request });
@@ -957,21 +1029,53 @@ test "windowFromId: known and unknown ids" {
     try testing.expect(windowFromId("24H") == null);
 }
 
-test "viewFromQuery: defaults, window and cursor parsing" {
+test "viewFromQuery: defaults, window, cursor and step parsing" {
     var view = try viewFromQuery("");
     try testing.expect(view.window == .h24);
     try testing.expect(view.before == null);
+    try testing.expect(view.step == 0);
 
     view = try viewFromQuery("window=7d");
     try testing.expect(view.window == .d7);
     try testing.expect(view.before == null);
 
-    view = try viewFromQuery("a=1&window=30d&before=2026-09-24T01:00:00Z");
+    view = try viewFromQuery("a=1&window=30d&before=2026-09-24T01:00:00Z&step=3");
     try testing.expect(view.window == .d30);
     try testing.expect(view.before != null);
+    try testing.expect(view.step == 3);
 
     try testing.expectError(error.UnknownWindow, viewFromQuery("window=99d"));
     try testing.expectError(error.BadCursor, viewFromQuery("before=yesterday"));
+    try testing.expectError(error.BadStep, viewFromQuery("step=-1"));
+    try testing.expectError(error.BadStep, viewFromQuery("step=soon"));
+}
+
+fn sameInstant(a: zdt.Datetime, b: zdt.Datetime) bool {
+    return (zdt.Datetime.compareUT(a, b) catch unreachable) == .eq;
+}
+
+test "windowEdges: step pages the window back by its own length" {
+    const now = dt("2026-10-23T12:00:00Z");
+
+    // step 0 ends at now; each step back is one window length
+    const cur = windowEdges(.{ .window = .d7 }, now);
+    try testing.expect(sameInstant(cur.we, now));
+    try testing.expect(sameInstant(cur.ws, dt("2026-10-16T12:00:00Z")));
+
+    // step 1 tiles the log contiguously: it ends where step 0 starts
+    const prev = windowEdges(.{ .window = .d7, .step = 1 }, now);
+    try testing.expect(sameInstant(prev.we, cur.ws));
+    try testing.expect(sameInstant(prev.ws, dt("2026-10-09T12:00:00Z")));
+
+    // the 24 h window steps by a day, not by a week
+    const day3 = windowEdges(.{ .window = .h24, .step = 3 }, now);
+    try testing.expect(sameInstant(day3.we, dt("2026-10-20T12:00:00Z")));
+    try testing.expect(sameInstant(day3.ws, dt("2026-10-19T12:00:00Z")));
+
+    // the 30 day window steps by 30 days
+    const month2 = windowEdges(.{ .window = .d30, .step = 2 }, now);
+    try testing.expect(sameInstant(month2.we, dt("2026-08-24T12:00:00Z")));
+    try testing.expect(sameInstant(month2.ws, dt("2026-07-25T12:00:00Z")));
 }
 
 test "writeDuration: human scales" {
@@ -1021,7 +1125,7 @@ test "renderHero: up, down, stale and error variants" {
         try testing.expect(std.mem.indexOf(u8, html, "stale-badge") != null);
     }
     {
-        const err = errSnapshot(.h24, snap.ws, snap.we, "boom");
+        const err = errSnapshot(.{ .window = .h24 }, snap.ws, snap.we, "boom");
         const html = try renderHero(arena, err, &zdt.Timezone.UTC);
         try testing.expect(std.mem.indexOf(u8, html, "hero unknown") != null);
         try testing.expect(std.mem.indexOf(u8, html, "boom") != null);
@@ -1059,8 +1163,16 @@ test "renderTimeline: segment geometry and error variant" {
     try testing.expect(std.mem.indexOf(u8, html, want_w_str) != null);
     try testing.expect(std.mem.indexOf(u8, html, "seg-down") != null);
     try testing.expect(std.mem.indexOf(u8, html, "Last 24 hours") != null);
+    try testing.expect(std.mem.indexOf(u8, html, "<span>now</span>") != null);
 
-    const err = errSnapshot(.h24, ws, we, "nope");
+    // a paged-back window names its end instead of claiming to reach now
+    var stepped = snap;
+    stepped.step = 2;
+    const html_stepped = try renderTimeline(arena, stepped, &zdt.Timezone.UTC);
+    try testing.expect(std.mem.indexOf(u8, html_stepped, "24 hours ending Fri 25 Sep") != null);
+    try testing.expect(std.mem.indexOf(u8, html_stepped, "<span>now</span>") == null);
+
+    const err = errSnapshot(.{ .window = .h24 }, ws, we, "nope");
     const html2 = try renderTimeline(arena, err, &zdt.Timezone.UTC);
     try testing.expect(std.mem.indexOf(u8, html2, "nope") != null);
 }
@@ -1114,6 +1226,63 @@ test "renderOutageTeaser: newest rows capped, link to the archive" {
     const html2 = try renderOutageTeaser(arena, few, &zdt.Timezone.UTC);
     try testing.expectEqual(outage_teaser_rows, std.mem.count(u8, html2, "<tr><td>"));
     try testing.expect(std.mem.indexOf(u8, html2, "All outages") == null);
+
+    // a paged-back view links into the archive at the same step
+    var paged = snap;
+    paged.step = 2;
+    const html3 = try renderOutageTeaser(arena, paged, &zdt.Timezone.UTC);
+    try testing.expect(std.mem.indexOf(u8, html3, "href=\"/outages?window=24h&step=2\"") != null);
+}
+
+test "renderPager: older always, newer only when stepped" {
+    var arena_state = testArena(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const ws = dt("2026-09-24T00:00:00Z");
+    const we = dt("2026-09-25T00:00:00Z");
+
+    // step 0: only Older, one step back
+    const live = Snapshot{
+        .ok = true,
+        .window = .h24,
+        .ws = ws,
+        .we = we,
+        .result = zero_result,
+    };
+    const html = try renderPager(arena, "/", live);
+    try testing.expect(std.mem.indexOf(u8, html, "id=\"pager\"") != null);
+    try testing.expect(std.mem.indexOf(u8, html, "href=\"/?window=24h&step=1\"") != null);
+    try testing.expect(std.mem.indexOf(u8, html, "← Older") != null);
+    try testing.expect(std.mem.indexOf(u8, html, "Newer") == null);
+
+    // step 1: Newer is the bare current-window URL, no step param
+    const one = Snapshot{
+        .ok = true,
+        .window = .h24,
+        .step = 1,
+        .ws = ws,
+        .we = we,
+        .result = zero_result,
+    };
+    const html_one = try renderPager(arena, "/", one);
+    try testing.expect(std.mem.indexOf(u8, html_one, "href=\"/?window=24h\">") != null);
+    try testing.expect(std.mem.indexOf(u8, html_one, "Newer →") != null);
+    try testing.expect(std.mem.indexOf(u8, html_one, "href=\"/?window=24h&step=2\"") != null);
+
+    // step 2 on the archive surface: Newer to step 1, Older to step 3
+    const stepped = Snapshot{
+        .ok = true,
+        .window = .d7,
+        .step = 2,
+        .ws = ws,
+        .we = we,
+        .result = zero_result,
+    };
+    const html_two = try renderPager(arena, "/outages", stepped);
+    try testing.expect(std.mem.indexOf(u8, html_two, "href=\"/outages?window=7d&step=1\"") != null);
+    try testing.expect(std.mem.indexOf(u8, html_two, "href=\"/outages?window=7d&step=3\"") != null);
+    try testing.expect(std.mem.indexOf(u8, html_two, "Newer →") != null);
 }
 
 test "renderArchive: breadcrumb, tabs and one full page wired" {
@@ -1140,7 +1309,16 @@ test "renderArchive: breadcrumb, tabs and one full page wired" {
     );
     try testing.expect(std.mem.indexOf(u8, html, "href=\"/outages?window=7d\"") != null);
     try testing.expectEqual(outage_page_size, std.mem.count(u8, html, "<tr><td>"));
-    try testing.expect(std.mem.indexOf(u8, html, "Older →") != null);
+    try testing.expect(std.mem.indexOf(u8, html, "← Older") != null);
+
+    // a paged-back view keeps its step in the breadcrumb and pager
+    var paged = snap;
+    paged.step = 2;
+    const html_paged = try renderArchive(arena, paged, &zdt.Timezone.UTC);
+    try testing.expect(
+        std.mem.indexOf(u8, html_paged, "<a href=\"/?window=7d&step=2\">← Dashboard</a>") != null,
+    );
+    try testing.expect(std.mem.indexOf(u8, html_paged, "href=\"/outages?window=7d&step=3\"") != null);
 }
 
 test "renderOutages: cursor paging, ongoing row and empty states" {
@@ -1167,7 +1345,7 @@ test "renderOutages: cursor paging, ongoing row and empty states" {
         // newest page: the outage_page_size newest rows, Older link, no Newer
         const html = try renderOutages(arena, snap, &zdt.Timezone.UTC);
         try testing.expect(std.mem.indexOf(u8, html, "still down") != null);
-        try testing.expect(std.mem.indexOf(u8, html, "Older →") != null);
+        try testing.expect(std.mem.indexOf(u8, html, "← Older") != null);
         try testing.expect(std.mem.indexOf(u8, html, "href=\"/outages?window=24h&before=") != null);
         try testing.expect(std.mem.indexOf(u8, html, "Newer") == null);
         // cursors must be URL-safe UTC ISO, never `+hh:mm` offsets
@@ -1177,8 +1355,8 @@ test "renderOutages: cursor paging, ongoing row and empty states" {
         // cursor one full page up: exactly that page remains, Older gone, Newer back
         snap.before = rows_buf[outage_page_size].start;
         const html = try renderOutages(arena, snap, &zdt.Timezone.UTC);
-        try testing.expect(std.mem.indexOf(u8, html, "Older →") == null);
-        try testing.expect(std.mem.indexOf(u8, html, "Newer") != null);
+        try testing.expect(std.mem.indexOf(u8, html, "← Older") == null);
+        try testing.expect(std.mem.indexOf(u8, html, "Newer →") != null);
         try testing.expect(std.mem.indexOf(u8, html, "still down") == null);
     }
     {
@@ -1187,6 +1365,12 @@ test "renderOutages: cursor paging, ongoing row and empty states" {
         const html = try renderOutages(arena, snap, &zdt.Timezone.UTC);
         try testing.expect(std.mem.indexOf(u8, html, "No outages before this point") != null);
         try testing.expect(std.mem.indexOf(u8, html, "Newer") != null);
+    }
+    {
+        // a paged-back view keeps its step in the cursor links
+        snap.step = 2;
+        const html = try renderOutages(arena, snap, &zdt.Timezone.UTC);
+        try testing.expect(std.mem.indexOf(u8, html, "&step=2&before=") != null);
     }
 
     const empty = Snapshot{
@@ -1212,7 +1396,7 @@ const zero_result: uptime.Result = .{
     .outage_count = 0,
 };
 
-test "snapshotBlocks: five datastar patch events concatenated" {
+test "snapshotBlocks: live regions concatenated as patch events" {
     var arena_state = testArena(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1227,8 +1411,9 @@ test "snapshotBlocks: five datastar patch events concatenated" {
     const blocks = try snapshotBlocks(arena, snap, &zdt.Timezone.UTC, 30, dt("2026-09-25T00:00:00Z"));
 
     const n = std.mem.count(u8, blocks, "event: datastar-patch-elements");
-    try testing.expectEqual(@as(usize, 5), n);
+    try testing.expectEqual(live_region_count, n);
     try testing.expect(std.mem.indexOf(u8, blocks, "id=\"hero\"") != null);
+    try testing.expect(std.mem.indexOf(u8, blocks, "id=\"pager\"") != null);
     try testing.expect(std.mem.indexOf(u8, blocks, "id=\"generated\"") != null);
 }
 
@@ -1246,22 +1431,35 @@ test "renderPage: shell wires fragments, tabs and the SSE bootstrap" {
     };
     const html = try renderPage(arena, snap, &zdt.Timezone.UTC, 30, dt("2026-09-25T00:00:00Z"));
 
-    // guards the placeholder order: the window seed must stay the first {s}
-    // in the shell and land inside the body's initial signals; the full
-    // opening tag catches dropped quotes in the fmt template's braces
+    // guards the placeholder order: the window seed must stay the first
+    // {s} in the shell and land inside the body's initial signals, with
+    // the step seed right after it; the full opening tag catches dropped
+    // quotes in the fmt template's braces
     try testing.expect(
-        std.mem.indexOf(u8, html, "<body\n  data-signals=\"{win: '7d'}\"\n  data-effect=") != null,
+        std.mem.indexOf(u8, html, "<body\n  data-signals=\"{win: '7d', step: 0}\"\n  data-effect=") != null,
     );
-    // the SSE stream is owned by one effect keyed on the win signal, so tab
-    // clicks restart it without a navigation
-    try testing.expect(std.mem.indexOf(u8, html, "@get('/events?window=' + $win") != null);
+    // the SSE stream is owned by one effect keyed on the win and step
+    // signals, so tab clicks restart it without a navigation
+    try testing.expect(
+        std.mem.indexOf(u8, html, "@get('/events?window=' + $win + '&step=' + $step") != null,
+    );
     try testing.expect(std.mem.indexOf(u8, html, "requestCancellation: window.__uptimeSse") != null);
     // live tabs switch the signal instead of navigating; href stays as the
-    // no-JS fallback and the URL is rewritten in place
+    // no-JS fallback, the step resets and the URL is rewritten in place
     try testing.expect(
-        std.mem.indexOf(u8, html, "$win = '7d'; history.replaceState(null, '', '/?window=7d')") != null,
+        std.mem.indexOf(u8, html, "$win = '7d'; $step = 0; history.replaceState(null, '', '/?window=7d')") != null,
     );
     try testing.expect(std.mem.indexOf(u8, html, "class=\"active\"") != null);
     try testing.expect(std.mem.indexOf(u8, html, "<div id=\"hero\"") != null);
     try testing.expect(std.mem.indexOf(u8, html, "Last 7 days") != null);
+    try testing.expect(std.mem.indexOf(u8, html, "id=\"pager\"") != null);
+
+    // a paged-back page seeds step 2 and labels the window by its end
+    var paged = snap;
+    paged.step = 2;
+    const html_paged = try renderPage(arena, paged, &zdt.Timezone.UTC, 30, dt("2026-09-25T00:00:00Z"));
+    try testing.expect(
+        std.mem.indexOf(u8, html_paged, "data-signals=\"{win: '7d', step: 2}\"") != null,
+    );
+    try testing.expect(std.mem.indexOf(u8, html_paged, "7 days ending Fri 25 Sep") != null);
 }
