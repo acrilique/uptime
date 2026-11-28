@@ -30,7 +30,13 @@ const default_tz = "localtime";
 
 /// family-sized: a handful of devices, each holding one SSE stream
 const max_connections: u32 = 32;
-const keepalive_ms: u64 = 15_000;
+/// SSE comment cadence: keeps intermediaries from dropping the stream,
+/// and a dead peer surfaces as a failed write within one heartbeat
+const heartbeat_ms: u64 = 1_000;
+/// longest accepted correlation id (hex-minted cids are 32 chars)
+const max_cid_len: usize = 64;
+/// bounded body for /view commands; the riding signals payload is tiny
+const max_body_bytes: usize = 4096;
 /// outages per archive page; older pages are reached via `before=` cursors
 const outage_page_size: usize = 15;
 /// rows the dashboard's outage teaser shows before linking to `/outages`
@@ -88,6 +94,10 @@ fn nsBetween(a: zdt.Datetime, b: zdt.Datetime) i128 {
 
 fn durSecs(s: i64) zdt.Duration {
     return zdt.Duration.fromTimespanMultiple(s, .second) catch unreachable;
+}
+
+fn durMs(ms: u64) zdt.Duration {
+    return zdt.Duration.fromTimespanMultiple(@intCast(ms), .millisecond) catch unreachable;
 }
 
 /// Same instant in UTC; naive datetimes pass through untouched.
@@ -566,7 +576,7 @@ fn renderTabs(arena: std.mem.Allocator, base: []const u8, current: Window, live:
         if (live) {
             try w.print(
                 "<a href=\"/?window={s}\" class=\"{s}\"" ++
-                    " data-on:click=\"evt.preventDefault(); $win = '{s}'; $step = 0; history.replaceState(null, '', '/?window={s}')\"" ++
+                    " data-on:click__prevent=\"$win = '{s}'; $step = 0; history.replaceState(null, '', '/?window={s}'); @post('/view', {{retry: 'error'}})\"" ++
                     " data-attr:class=\"$win === '{s}' ? 'active' : ''\">{s}</a>",
                 .{ spec.id, tabCls(current, @enumFromInt(i)), spec.id, spec.id, spec.id, spec.tab },
             );
@@ -580,22 +590,23 @@ fn renderTabs(arena: std.mem.Allocator, base: []const u8, current: Window, live:
     return buf.written();
 }
 
-/// Step pager: pages the window back/forward by its own length. Plain
-/// links, unlike the signal-driven tabs — stepping is a coarse, rare move
-/// and the URL should carry it honestly. Arrows follow the timeline's
-/// axis: ← into the past, → toward now. Carries `id="pager"` so the SSE
-/// stream can morph it back to the step-0 state after a tab click.
-fn renderPager(arena: std.mem.Allocator, base: []const u8, snap: Snapshot) ![]const u8 {
+fn renderPager(arena: std.mem.Allocator, base: []const u8, snap: Snapshot, live: bool) ![]const u8 {
     var buf: Io.Writer.Allocating = .init(arena);
     const w = &buf.writer;
+    const rewrite = "history.replaceState(null, '', '/?window=' + $win +" ++
+        " ($step > 0 ? '&step=' + $step : '')); @post('/view', {retry: 'error'})";
     try w.writeAll("<nav id=\"pager\" class=\"pager steps\" aria-label=\"Period\">");
     try w.writeAll("<a href=\"");
     try writeViewHref(w, base, snap.window, snap.step +| 1, null);
-    try w.writeAll("\">← Older</a>");
+    try w.writeAll("\"");
+    if (live) try w.print(" data-on:click__prevent=\"$step = $step + 1; {s}\"", .{rewrite});
+    try w.writeAll(">← Older</a>");
     if (snap.step > 0) {
         try w.writeAll("<a href=\"");
         try writeViewHref(w, base, snap.window, snap.step - 1, null);
-        try w.writeAll("\">Newer →</a>");
+        try w.writeAll("\"");
+        if (live) try w.print(" data-on:click__prevent=\"$step = $step - 1; {s}\"", .{rewrite});
+        try w.writeAll(">Newer →</a>");
     }
     try w.writeAll("</nav>");
     return buf.written();
@@ -607,6 +618,7 @@ fn renderPage(
     tz: *const zdt.Timezone,
     refresh_s: u32,
     now: zdt.Datetime,
+    cid: []const u8,
 ) ![]const u8 {
     const hero = try renderHero(arena, snap, tz);
     const summary = try renderSummary(arena, snap);
@@ -614,11 +626,12 @@ fn renderPage(
     const outages = try renderOutageTeaser(arena, snap, tz);
     const generated = try wrapGenerated(arena, try renderGenerated(arena, now, tz, refresh_s));
     const tabs = try renderTabs(arena, "/", snap.window, true);
-    const pager = try renderPager(arena, "/", snap);
+    const pager = try renderPager(arena, "/", snap, true);
 
     return std.fmt.allocPrint(arena, shell_tpl, .{
-        windowSpec(snap.window).id, // <body data-signals> SSE bootstrap, first {s} in the shell
-        snap.step, // seeds $step next to $win in the same data-signals
+        windowSpec(snap.window).id,
+        snap.step,
+        cid,
         hero,
         tabs,
         pager,
@@ -639,7 +652,7 @@ fn renderArchive(arena: std.mem.Allocator, snap: Snapshot, tz: *const zdt.Timezo
     return std.fmt.allocPrint(arena, archive_tpl, .{
         head.written(),
         try renderTabs(arena, "/outages", snap.window, false),
-        try renderPager(arena, "/outages", snap),
+        try renderPager(arena, "/outages", snap, false),
         try renderOutages(arena, snap, tz),
     });
 }
@@ -654,7 +667,7 @@ fn snapshotBlocks(
     now: zdt.Datetime,
 ) ![]const u8 {
     const hero = try datastar.patchElements(arena, try renderHero(arena, snap, tz), .{});
-    const pager = try datastar.patchElements(arena, try renderPager(arena, "/", snap), .{});
+    const pager = try datastar.patchElements(arena, try renderPager(arena, "/", snap, true), .{});
     const summary = try datastar.patchElements(arena, try renderSummary(arena, snap), .{});
     const timeline = try datastar.patchElements(arena, try renderTimeline(arena, snap, tz), .{});
     const outages = try datastar.patchElements(arena, try renderOutageTeaser(arena, snap, tz), .{});
@@ -677,11 +690,171 @@ fn wrapGenerated(arena: std.mem.Allocator, inner: []const u8) ![]const u8 {
 
 const Config = struct {
     log_path: []const u8,
-    refresh_ms: u64,
     refresh_s: u32,
     threshold: zdt.Duration,
     tz: *const zdt.Timezone,
 };
+
+const PageSignals = struct {
+    cid: []const u8 = "",
+    win: []const u8 = "",
+    step: ?u16 = null,
+};
+
+fn parseSignals(arena: std.mem.Allocator, text: []const u8) ?PageSignals {
+    return std.json.parseFromSliceLeaky(
+        PageSignals,
+        arena,
+        text,
+        .{ .ignore_unknown_fields = true },
+    ) catch null;
+}
+fn percentDecode(arena: std.mem.Allocator, s: []const u8) ![]u8 {
+    const out = try arena.alloc(u8, s.len);
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i < s.len) {
+        const c = s[i];
+        if (c == '%' and i + 2 < s.len) {
+            const hi = std.fmt.charToDigit(s[i + 1], 16) catch return error.InvalidEscape;
+            const lo = std.fmt.charToDigit(s[i + 2], 16) catch return error.InvalidEscape;
+            out[n] = hi * 16 + lo;
+            i += 3;
+        } else if (c == '+') {
+            out[n] = ' ';
+            i += 1;
+        } else {
+            out[n] = c;
+            i += 1;
+        }
+        n += 1;
+    }
+    return out[0..n];
+}
+
+fn signalsFromQuery(arena: std.mem.Allocator, query: []const u8) PageSignals {
+    var it = std.mem.splitScalar(u8, query, '&');
+    while (it.next()) |pair| {
+        if (!std.mem.startsWith(u8, pair, "datastar=")) continue;
+        const text = percentDecode(arena, pair["datastar=".len..]) catch return .{};
+        return parseSignals(arena, text) orelse .{};
+    }
+    return .{};
+}
+
+fn viewFromSignals(sig: PageSignals) View {
+    return .{
+        .window = windowFromId(sig.win) orelse .h24,
+        .step = sig.step orelse 0,
+    };
+}
+
+fn viewFromCommand(sig: PageSignals) !View {
+    return .{
+        .window = windowFromId(sig.win) orelse return error.UnknownWindow,
+        .step = sig.step orelse 0,
+    };
+}
+
+const StreamSlot = struct {
+    cid_buf: [max_cid_len]u8 = undefined,
+    cid_len: usize = 0,
+    view: View = .{},
+    version: u64 = 0,
+    gen: u64 = 0,
+    in_use: bool = false,
+    wake: Io.Semaphore = .{},
+
+    fn cid(s: *const StreamSlot) []const u8 {
+        return s.cid_buf[0..s.cid_len];
+    }
+};
+
+const StreamHandle = struct {
+    index: usize,
+    gen: u64,
+};
+
+const Registry = struct {
+    mutex: Io.Mutex = .init,
+    slots: [max_connections]StreamSlot = @splat(.{}),
+    next_gen: u64 = 0,
+
+    fn register(r: *Registry, io: Io, claim: []const u8, view: View) ?StreamHandle {
+        std.debug.assert(claim.len > 0 and claim.len <= max_cid_len);
+        var superseded_wake: ?*Io.Semaphore = null;
+        defer if (superseded_wake) |sem| sem.post(io);
+
+        r.mutex.lockUncancelable(io);
+        defer r.mutex.unlock(io);
+
+        for (&r.slots, 0..) |*s, i| {
+            if (!s.in_use or !std.mem.eql(u8, s.cid(), claim)) continue;
+            r.next_gen += 1;
+            s.gen = r.next_gen;
+            s.view = view;
+            superseded_wake = &s.wake; // old owner wakes and exits
+            return .{ .index = i, .gen = s.gen };
+        }
+        for (&r.slots, 0..) |*s, i| {
+            if (s.in_use) continue;
+            r.next_gen += 1;
+            s.gen = r.next_gen;
+            s.in_use = true;
+            s.cid_len = claim.len;
+            @memcpy(s.cid_buf[0..claim.len], claim);
+            s.view = view;
+            return .{ .index = i, .gen = s.gen };
+        }
+        return null;
+    }
+
+    fn command(r: *Registry, io: Io, cid_: []const u8, view: View) bool {
+        var wake: ?*Io.Semaphore = null;
+        {
+            r.mutex.lockUncancelable(io);
+            defer r.mutex.unlock(io);
+            for (&r.slots) |*s| {
+                if (!s.in_use or !std.mem.eql(u8, s.cid(), cid_)) continue;
+                s.view = view;
+                s.version += 1;
+                wake = &s.wake;
+                break;
+            }
+        }
+        if (wake) |sem| sem.post(io);
+        return wake != null;
+    }
+
+    fn state(r: *Registry, io: Io, h: StreamHandle) ?struct { view: View, version: u64 } {
+        r.mutex.lockUncancelable(io);
+        defer r.mutex.unlock(io);
+        const s = &r.slots[h.index];
+        if (!s.in_use or s.gen != h.gen) return null;
+        return .{ .view = s.view, .version = s.version };
+    }
+
+    fn unregister(r: *Registry, io: Io, h: StreamHandle) void {
+        r.mutex.lockUncancelable(io);
+        defer r.mutex.unlock(io);
+        const s = &r.slots[h.index];
+        if (s.in_use and s.gen == h.gen) {
+            s.in_use = false;
+            s.cid_len = 0;
+        }
+    }
+};
+
+var streams: Registry = .{};
+
+const cid_raw_bytes = 16;
+const cid_hex_len = cid_raw_bytes * 2;
+
+fn mintCid(io: Io, buf: *[cid_hex_len]u8) ![]const u8 {
+    var raw: [cid_raw_bytes]u8 = undefined;
+    try io.randomSecure(&raw);
+    return std.fmt.bufPrint(buf, "{x}", .{raw});
+}
 
 var active_conns: std.atomic.Value(u32) = .init(0);
 
@@ -784,7 +957,6 @@ pub fn main(init: std.process.Init) !void {
 
     const cfg = Config{
         .log_path = log_path,
-        .refresh_ms = @as(u64, refresh) * std.time.ms_per_s,
         .refresh_s = refresh,
         .threshold = try zdt.Duration.fromTimespanMultiple(
             @intFromFloat(threshold_sec),
@@ -866,9 +1038,23 @@ fn handleRequest(
     cfg: *const Config,
     request: *std.http.Server.Request,
 ) !void {
+    const target = request.head.target;
+    const q_idx = std.mem.indexOfScalar(u8, target, '?');
+    const path = if (q_idx) |i| target[0..i] else target;
+    const query = if (q_idx) |i| target[i + 1 ..] else "";
+
+    if (std.mem.eql(u8, path, "/view")) {
+        if (request.head.method != .POST) {
+            return request.respond("method not allowed", .{
+                .status = .method_not_allowed,
+                .keep_alive = false,
+                .extra_headers = &.{.{ .name = "allow", .value = "POST" }},
+            });
+        }
+        return handleViewCommand(io, arena, request);
+    }
+
     if (request.head.method != .GET) {
-        // close rather than drain: a body-carrying method without framing
-        // headers cannot be safely skipped for a next request on this pipe
         return request.respond("method not allowed", .{
             .status = .method_not_allowed,
             .keep_alive = false,
@@ -876,16 +1062,12 @@ fn handleRequest(
         });
     }
 
-    const target = request.head.target;
-    const q_idx = std.mem.indexOfScalar(u8, target, '?');
-    const path = if (q_idx) |i| target[0..i] else target;
-    const query = if (q_idx) |i| target[i + 1 ..] else "";
-
     if (std.mem.eql(u8, path, "/")) {
         const view = viewFromQuery(query) catch |e| return badQuery(request, e);
         const now = zdt.Datetime.nowUTC(io);
         const snap = buildSnapshot(io, arena, cfg.log_path, view, cfg.threshold, now);
-        const body = try renderPage(arena, snap, cfg.tz, cfg.refresh_s, now);
+        var cid_buf: [cid_hex_len]u8 = undefined;
+        const body = try renderPage(arena, snap, cfg.tz, cfg.refresh_s, now, try mintCid(io, &cid_buf));
         return request.respond(body, .{
             .extra_headers = &.{.{ .name = "content-type", .value = "text/html; charset=UTF-8" }},
         });
@@ -902,8 +1084,7 @@ fn handleRequest(
     }
 
     if (std.mem.eql(u8, path, "/events")) {
-        const view = viewFromQuery(query) catch |e| return badQuery(request, e);
-        return handleEvents(io, gpa, cfg, request, view);
+        return handleEvents(io, gpa, cfg, request, signalsFromQuery(arena, query));
     }
 
     if (std.mem.eql(u8, path, "/style.css")) {
@@ -923,9 +1104,6 @@ fn handleRequest(
     return request.respond("not found", .{ .status = .not_found });
 }
 
-/// The query parameters that pick what a page renders: `window` (default
-/// when absent, error when unknown), `before`, the outage-list cursor, and
-/// `step`, how many window-lengths back from now the view is paged.
 const View = struct {
     window: Window = .h24,
     before: ?zdt.Datetime = null,
@@ -967,7 +1145,7 @@ fn handleEvents(
     gpa: std.mem.Allocator,
     cfg: *const Config,
     request: *std.http.Server.Request,
-    view: View,
+    sig: PageSignals,
 ) !void {
     var body_buffer: [4096]u8 = undefined;
     var body = try request.respondStreaming(&body_buffer, .{
@@ -980,6 +1158,23 @@ fn handleEvents(
     });
     // push the headers before the first (possibly slow) tick
     try body.flush();
+
+    var view = viewFromSignals(sig);
+    const handle: ?StreamHandle = if (sig.cid.len > 0 and sig.cid.len <= max_cid_len)
+        streams.register(io, sig.cid, view)
+    else
+        null;
+    defer if (handle) |h| streams.unregister(io, h);
+
+    var seen_version: u64 = 0;
+    if (handle) |h| {
+        // adopt view and version from one read: a command landing right
+        // after register must not be marked seen while its view is dropped
+        if (streams.state(io, h)) |st| {
+            view = st.view;
+            seen_version = st.version;
+        }
+    }
 
     var tick: std.heap.ArenaAllocator = .init(gpa);
     defer tick.deinit();
@@ -995,20 +1190,78 @@ fn handleEvents(
         body.writer.flush() catch return;
         body.flush() catch return;
 
-        // sleep until the next tick, emitting a keepalive comment so
-        // intermediaries and the browser do not drop the stream
-        var slept: u64 = 0;
-        while (slept < cfg.refresh_ms) {
-            const step = @min(keepalive_ms, cfg.refresh_ms - slept);
-            io.sleep(.fromMilliseconds(step), .real) catch return;
-            slept += step;
-            if (slept < cfg.refresh_ms) {
+        const deadline = now.add(durSecs(@intCast(cfg.refresh_s))) catch unreachable;
+        var next_keepalive = now.add(durMs(heartbeat_ms)) catch unreachable;
+
+        while (true) {
+            const now2 = zdt.Datetime.nowUTC(io);
+            const wait_ns: i128 = @max(
+                @min(nsBetween(deadline, now2), nsBetween(next_keepalive, now2)),
+                0,
+            );
+
+            if (handle) |h| {
+                streams.slots[h.index].wake.waitTimeout(io, .{
+                    .duration = .{ .raw = Io.Duration.fromNanoseconds(@intCast(wait_ns)), .clock = .real },
+                }) catch |err| switch (err) {
+                    error.Timeout => {},
+                    error.Canceled => return,
+                };
+            } else {
+                io.sleep(
+                    .fromMilliseconds(@intCast(@divTrunc(wait_ns, std.time.ns_per_ms))),
+                    .real,
+                ) catch return;
+            }
+
+            if (handle) |h| {
+                // superseded by a same-cid reopen, or unregistered
+                const st = streams.state(io, h) orelse return;
+                if (st.version != seen_version) {
+                    view = st.view;
+                    seen_version = st.version;
+                    break; // re-render now, not one refresh interval later
+                }
+            }
+
+            const now3 = zdt.Datetime.nowUTC(io);
+            if (nsBetween(deadline, now3) <= 0) break;
+            if (nsBetween(next_keepalive, now3) <= 0) {
                 body.writer.writeAll(": keepalive\n\n") catch return;
                 body.writer.flush() catch return;
                 body.flush() catch return;
+                next_keepalive = now3.add(durMs(heartbeat_ms)) catch unreachable;
             }
         }
     }
+}
+
+fn badCommand(request: *std.http.Server.Request, msg: []const u8) !void {
+    // the body may be left unread; do not reuse the connection
+    return request.respond(msg, .{ .status = .bad_request, .keep_alive = false });
+}
+
+fn handleViewCommand(io: Io, arena: std.mem.Allocator, request: *std.http.Server.Request) !void {
+    var reader_buffer: [1024]u8 = undefined;
+    var body_buffer: [max_body_bytes]u8 = undefined;
+
+    const body_reader = request.readerExpectContinue(&reader_buffer) catch
+        return badCommand(request, "invalid expectation");
+    const len = body_reader.readSliceShort(&body_buffer) catch
+        return badCommand(request, "unreadable body");
+    if (len == body_buffer.len) return badCommand(request, "body too large");
+
+    const sig = parseSignals(arena, body_buffer[0..len]) orelse
+        return badCommand(request, "invalid signals");
+    if (sig.cid.len == 0 or sig.cid.len > max_cid_len)
+        return badCommand(request, "missing stream id");
+    const view = viewFromCommand(sig) catch
+        return badCommand(request, "unknown window");
+
+    // A click can beat the initial /events registration; Datastar retries errors.
+    if (!streams.command(io, sig.cid, view))
+        return request.respond("", .{ .status = .conflict });
+    return request.respond("", .{ .status = .no_content });
 }
 
 // ---------------------------------------------------------------------------
@@ -1242,7 +1495,9 @@ test "renderPager: older always, newer only when stepped" {
     const ws = dt("2026-09-24T00:00:00Z");
     const we = dt("2026-09-25T00:00:00Z");
 
-    // step 0: only Older, one step back
+    // step 0: only Older, one step back; live links command the stream and
+    // step relative to the signal so rapid clicks compose, while the href
+    // stays the honest no-JS fallback
     const live = Snapshot{
         .ok = true,
         .window = .h24,
@@ -1250,13 +1505,17 @@ test "renderPager: older always, newer only when stepped" {
         .we = we,
         .result = zero_result,
     };
-    const html = try renderPager(arena, "/", live);
+    const html = try renderPager(arena, "/", live, true);
     try testing.expect(std.mem.indexOf(u8, html, "id=\"pager\"") != null);
     try testing.expect(std.mem.indexOf(u8, html, "href=\"/?window=24h&step=1\"") != null);
+    try testing.expect(std.mem.indexOf(u8, html, "data-on:click__prevent=\"$step = $step + 1") != null);
+    try testing.expect(std.mem.indexOf(u8, html, "@post('/view', {retry: 'error'})") != null);
     try testing.expect(std.mem.indexOf(u8, html, "← Older") != null);
     try testing.expect(std.mem.indexOf(u8, html, "Newer") == null);
 
-    // step 1: Newer is the bare current-window URL, no step param
+    // step 1: Newer is the bare current-window URL, no step param; its
+    // command steps the signal down. The bare href must not match the
+    // Older link, which carries &step=2
     const one = Snapshot{
         .ok = true,
         .window = .h24,
@@ -1265,12 +1524,13 @@ test "renderPager: older always, newer only when stepped" {
         .we = we,
         .result = zero_result,
     };
-    const html_one = try renderPager(arena, "/", one);
-    try testing.expect(std.mem.indexOf(u8, html_one, "href=\"/?window=24h\">") != null);
+    const html_one = try renderPager(arena, "/", one, true);
+    try testing.expect(std.mem.indexOf(u8, html_one, "href=\"/?window=24h\" data-on:click__prevent=") != null);
+    try testing.expect(std.mem.indexOf(u8, html_one, "data-on:click__prevent=\"$step = $step - 1") != null);
     try testing.expect(std.mem.indexOf(u8, html_one, "Newer →") != null);
     try testing.expect(std.mem.indexOf(u8, html_one, "href=\"/?window=24h&step=2\"") != null);
 
-    // step 2 on the archive surface: Newer to step 1, Older to step 3
+    // step 2 on the archive surface: plain links, nothing scripted
     const stepped = Snapshot{
         .ok = true,
         .window = .d7,
@@ -1279,10 +1539,11 @@ test "renderPager: older always, newer only when stepped" {
         .we = we,
         .result = zero_result,
     };
-    const html_two = try renderPager(arena, "/outages", stepped);
-    try testing.expect(std.mem.indexOf(u8, html_two, "href=\"/outages?window=7d&step=1\"") != null);
+    const html_two = try renderPager(arena, "/outages", stepped, false);
+    try testing.expect(std.mem.indexOf(u8, html_two, "href=\"/outages?window=7d&step=1\">Newer →</a>") != null);
     try testing.expect(std.mem.indexOf(u8, html_two, "href=\"/outages?window=7d&step=3\"") != null);
     try testing.expect(std.mem.indexOf(u8, html_two, "Newer →") != null);
+    try testing.expect(std.mem.indexOf(u8, html_two, "data-on:") == null);
 }
 
 test "renderArchive: breadcrumb, tabs and one full page wired" {
@@ -1417,7 +1678,7 @@ test "snapshotBlocks: live regions concatenated as patch events" {
     try testing.expect(std.mem.indexOf(u8, blocks, "id=\"generated\"") != null);
 }
 
-test "renderPage: shell wires fragments, tabs and the SSE bootstrap" {
+test "renderPage: shell wires fragments, tabs and the single-stream bootstrap" {
     var arena_state = testArena(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1429,25 +1690,28 @@ test "renderPage: shell wires fragments, tabs and the SSE bootstrap" {
         .we = dt("2026-09-25T00:00:00Z"),
         .result = zero_result,
     };
-    const html = try renderPage(arena, snap, &zdt.Timezone.UTC, 30, dt("2026-09-25T00:00:00Z"));
+    const html = try renderPage(arena, snap, &zdt.Timezone.UTC, 30, dt("2026-09-25T00:00:00Z"), "testcid");
 
-    // guards the placeholder order: the window seed must stay the first
-    // {s} in the shell and land inside the body's initial signals, with
-    // the step seed right after it; the full opening tag catches dropped
-    // quotes in the fmt template's braces
+    // single-stream CQRS bootstrap: the seeds land inside the body's
+    // initial signals (window first, then step, then the per-render cid),
+    // and one view-agnostic stream opens via data-init; the full opening
+    // tag catches dropped quotes in the fmt template's braces
     try testing.expect(
-        std.mem.indexOf(u8, html, "<body\n  data-signals=\"{win: '7d', step: 0}\"\n  data-effect=") != null,
+        std.mem.indexOf(u8, html, "<body\n  data-signals=\"{win: '7d', step: 0, cid: 'testcid'}\"\n  data-init=") != null,
     );
-    // the SSE stream is owned by one effect keyed on the win and step
-    // signals, so tab clicks restart it without a navigation
+    try testing.expect(std.mem.indexOf(u8, html, "data-init=\"@get('/events')\"") != null);
+    // the per-view effect stream and its abort machinery are gone: view
+    // changes are now commands on the one stream
+    try testing.expect(std.mem.indexOf(u8, html, "data-effect") == null);
+    try testing.expect(std.mem.indexOf(u8, html, "__uptimeSse") == null);
+    // tabs command the stream instead of navigating; the href stays as
+    // the no-JS fallback, the step resets and the URL is rewritten in place
     try testing.expect(
-        std.mem.indexOf(u8, html, "@get('/events?window=' + $win + '&step=' + $step") != null,
-    );
-    try testing.expect(std.mem.indexOf(u8, html, "requestCancellation: window.__uptimeSse") != null);
-    // live tabs switch the signal instead of navigating; href stays as the
-    // no-JS fallback, the step resets and the URL is rewritten in place
-    try testing.expect(
-        std.mem.indexOf(u8, html, "$win = '7d'; $step = 0; history.replaceState(null, '', '/?window=7d')") != null,
+        std.mem.indexOf(
+            u8,
+            html,
+            "$win = '7d'; $step = 0; history.replaceState(null, '', '/?window=7d'); @post('/view', {retry: 'error'})",
+        ) != null,
     );
     try testing.expect(std.mem.indexOf(u8, html, "class=\"active\"") != null);
     try testing.expect(std.mem.indexOf(u8, html, "<div id=\"hero\"") != null);
@@ -1457,9 +1721,149 @@ test "renderPage: shell wires fragments, tabs and the SSE bootstrap" {
     // a paged-back page seeds step 2 and labels the window by its end
     var paged = snap;
     paged.step = 2;
-    const html_paged = try renderPage(arena, paged, &zdt.Timezone.UTC, 30, dt("2026-09-25T00:00:00Z"));
+    const html_paged = try renderPage(arena, paged, &zdt.Timezone.UTC, 30, dt("2026-09-25T00:00:00Z"), "testcid");
     try testing.expect(
-        std.mem.indexOf(u8, html_paged, "data-signals=\"{win: '7d', step: 2}\"") != null,
+        std.mem.indexOf(u8, html_paged, "data-signals=\"{win: '7d', step: 2, cid: 'testcid'}\"") != null,
     );
     try testing.expect(std.mem.indexOf(u8, html_paged, "7 days ending Fri 25 Sep") != null);
+}
+
+test "percentDecode: pairs, plus and passthrough" {
+    var arena_state = testArena(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const cases = [_]struct { in: []const u8, want: []const u8 }{
+        .{ .in = "24h", .want = "24h" },
+        .{ .in = "a+b", .want = "a b" },
+        .{ .in = "%2B", .want = "+" },
+        .{ .in = "%7B%22win%22%3A%227d%22%7D", .want = "{\"win\":\"7d\"}" },
+    };
+    for (cases) |c| {
+        const got = try percentDecode(arena, c.in);
+        try testing.expectEqualStrings(c.want, got);
+    }
+    // truncated escapes pass through rather than erroring
+    try testing.expectEqualStrings("100%", try percentDecode(arena, "100%"));
+    try testing.expectError(error.InvalidEscape, percentDecode(arena, "%zz"));
+}
+
+test "signalsFromQuery: rides, defaults and garbage" {
+    var arena_state = testArena(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // the browser URL-encodes every signal into the `datastar` param
+    const sig = signalsFromQuery(
+        arena,
+        "datastar=" ++ "%7B%22cid%22%3A%22a1%22%2C%22win%22%3A%227d%22%2C%22step%22%3A2%7D",
+    );
+    try testing.expectEqualStrings("a1", sig.cid);
+    try testing.expectEqualStrings("7d", sig.win);
+    try testing.expectEqual(@as(u16, 2), sig.step.?);
+
+    // no param (a plain curl, or a page without signals): defaults
+    const none = signalsFromQuery(arena, "window=7d&step=2");
+    try testing.expectEqualStrings("", none.cid);
+    try testing.expectEqualStrings("", none.win);
+    try testing.expect(none.step == null);
+
+    // a garbled payload is treated as absent, not rejected
+    const bad = signalsFromQuery(arena, "datastar=%7Bnope");
+    try testing.expectEqualStrings("", bad.cid);
+}
+
+test "parseSignals: unknown fields ignored, step bounded" {
+    var arena_state = testArena(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const sig = parseSignals(arena, "{\"win\":\"24h\",\"other\":true}").?;
+    try testing.expectEqualStrings("24h", sig.win);
+    try testing.expect(sig.step == null);
+
+    try testing.expect(parseSignals(arena, "{\"step\":70000}") == null);
+    try testing.expect(parseSignals(arena, "not json") == null);
+    try testing.expect(parseSignals(arena, "") == null);
+}
+
+test "viewFromSignals defaults, viewFromCommand rejects" {
+    // a stream GET is browser-minted: unknown values fall back to the
+    // default window rather than failing the stream
+    const adopted = viewFromSignals(.{ .win = "junk" });
+    try testing.expect(adopted.window == .h24);
+    try testing.expectEqual(@as(u16, 0), adopted.step);
+
+    const honest = viewFromSignals(.{ .win = "7d", .step = 3 });
+    try testing.expect(honest.window == .d7);
+    try testing.expectEqual(@as(u16, 3), honest.step);
+
+    // a command names its target exactly; junk is rejected
+    try testing.expectError(error.UnknownWindow, viewFromCommand(.{ .win = "junk" }));
+}
+
+test "Registry: command path, stale correlation, supersession" {
+    const io = testing.io;
+    var reg: Registry = .{};
+
+    const h = reg.register(io, "phone", .{ .window = .h24 }).?;
+    try testing.expectEqual(Window.h24, reg.state(io, h).?.view.window);
+
+    // a command retargets exactly the named stream
+    try testing.expect(reg.command(io, "phone", .{ .window = .d7, .step = 2 }));
+    const st = reg.state(io, h).?;
+    try testing.expectEqual(Window.d7, st.view.window);
+    try testing.expectEqual(@as(u16, 2), st.view.step);
+    try testing.expect(st.version > 0);
+
+    // stale correlation: no live stream holds this cid
+    try testing.expect(!reg.command(io, "gone", .{ .window = .d30 }));
+
+    // a second device keeps its own view state
+    const h2 = reg.register(io, "laptop", .{ .window = .d30, .step = 1 }).?;
+    _ = reg.command(io, "laptop", .{ .window = .d30, .step = 5 });
+    try testing.expectEqual(@as(u16, 2), reg.state(io, h).?.view.step);
+    try testing.expectEqual(@as(u16, 5), reg.state(io, h2).?.view.step);
+
+    // unregistering frees the cid; later commands are stale
+    reg.unregister(io, h2);
+    try testing.expect(!reg.command(io, "laptop", .{ .window = .h24 }));
+
+    // re-registering the same cid supersedes the old owner
+    const h3 = reg.register(io, "phone", .{ .window = .d30 }).?;
+    try testing.expect(reg.state(io, h) == null);
+    try testing.expectEqual(Window.d30, reg.state(io, h3).?.view.window);
+
+    reg.unregister(io, h);
+    reg.unregister(io, h3);
+}
+
+test "Registry: a full table refuses new claims instead of blocking" {
+    const io = testing.io;
+    var reg: Registry = .{};
+
+    var first: ?StreamHandle = null;
+    var i: usize = 0;
+    while (i < max_connections) : (i += 1) {
+        var name_buf: [max_cid_len]u8 = undefined;
+        const name = try std.fmt.bufPrint(&name_buf, "stream{d}", .{i});
+        const h = reg.register(io, name, .{}) orelse unreachable;
+        if (first == null) first = h;
+    }
+    try testing.expect(reg.register(io, "overflow", .{}) == null);
+
+    reg.unregister(io, first.?);
+    try testing.expect(reg.register(io, "overflow", .{}) != null);
+}
+
+test "mintCid: hex, per-render uniqueness" {
+    const io = testing.io;
+    var a_buf: [cid_hex_len]u8 = undefined;
+    var b_buf: [cid_hex_len]u8 = undefined;
+    const a = try mintCid(io, &a_buf);
+    const b = try mintCid(io, &b_buf);
+
+    try testing.expectEqual(cid_hex_len, a.len);
+    for (a) |c| try testing.expect(std.ascii.isHex(c));
+    try testing.expect(!std.mem.eql(u8, a, b));
 }
