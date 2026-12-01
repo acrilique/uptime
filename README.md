@@ -31,9 +31,9 @@ host, pointed at the same log file:
 
 - `uptime-monitor <log> [--target 8.8.8.8,1.1.1.1,9.9.9.9] [--timeout 2]
   [--num-retries N]` on a systemd timer or cron. All targets are probed in
-  parallel and the connection counts as UP on a strict majority of answers;
-  each transition and heartbeat is followed by a `#` comment recording the
-  per-server outcome (ignored by the parser and dashboard).
+  parallel and the connection counts as UP on a strict majority of answers.
+  Lines starting with `#` are ignored by the parser and dashboard, so the log
+  can be annotated by hand.
 - `uptime-dashboard <log> [--address 0.0.0.0] [--port 8080] [--refresh 30]
   [--tz localtime]` as a long-running service
 
